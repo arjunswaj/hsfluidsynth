@@ -63,4 +63,11 @@ tests = testGroup "Resource"
         case r of
             Left (_ :: SomeException) -> return ()
             Right _                   -> assertFailure "expected exception"
+    , testCase "child synth keeps settings alive after withSettings exits" $ do
+        synth <- withSettings $ \s -> do
+            setNum s "synth.sample-rate" 48000
+            newSynth s
+        synthSystemReset synth
+        buf <- renderPCM synth 64
+        pcmSampleRate buf @?= 48000
     ]

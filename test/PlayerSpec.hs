@@ -1,5 +1,6 @@
 module Main where
 
+import qualified Data.ByteString as BS
 import Sound.Fluidsynth
 import Test.Tasty
 import Test.Tasty.HUnit
@@ -12,7 +13,7 @@ tests = testGroup "Player"
     [ testCase "newPlayer creates a player" $ do
         s <- newSettings
         synth <- newSynth s
-        player <- newPlayer synth
+        _ <- newPlayer synth
         return ()
     , testCase "player play/stop/join cycle" $ do
         s <- newSettings
@@ -53,4 +54,18 @@ tests = testGroup "Player"
         synth <- newSynth s
         _ <- newPlayer synth
         return ()
+    , testCase "playerAddMem loads MIDI bytes and plays" $ do
+        midiBytes <- BS.readFile "test/data/test.mid"
+        withSettings $ \s -> do
+            setStr s "player.timing-source" "sample"
+            synth <- newSynth s
+            withPlayer synth $ \player -> do
+                playerAddMem player midiBytes
+                playerPlay player
+                status <- playerGetStatus player
+                status @?= PlayerPlaying
+                playerStop player
+                playerJoin player
+                status' <- playerGetStatus player
+                status' @?= PlayerDone
     ]

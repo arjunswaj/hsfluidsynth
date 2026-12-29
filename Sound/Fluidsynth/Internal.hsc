@@ -68,6 +68,7 @@ module Sound.Fluidsynth.Internal where
 #ccall new_fluid_player , Ptr <fluid_synth_t> -> IO (Ptr <fluid_player_t>)
 #ccall delete_fluid_player , Ptr <fluid_player_t> -> IO ()
 #ccall fluid_player_add , Ptr <fluid_player_t> -> CString -> IO CInt
+#ccall fluid_player_add_mem , Ptr <fluid_player_t> -> Ptr () -> CSize -> IO CInt
 #ccall fluid_player_play , Ptr <fluid_player_t> -> IO CInt
 #ccall fluid_player_stop , Ptr <fluid_player_t> -> IO CInt
 #ccall fluid_player_join , Ptr <fluid_player_t> -> IO CInt

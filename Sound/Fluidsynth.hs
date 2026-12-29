@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns               #-}
 {-# LANGUAGE CPP                        #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 -- Copyright 2014 Google Inc. All rights reserved.
@@ -43,6 +44,7 @@ module Sound.Fluidsynth
     ,Player()
     ,PlayerStatus(..)
     ,playerAdd
+    ,playerAddMem
     ,playerPlay
     ,playerStop
     ,playerJoin
@@ -85,17 +87,20 @@ import           Control.Concurrent.MVar   (MVar, modifyMVar, modifyMVar_,
                                             newMVar)
 import           Control.Exception         (bracket, finally)
 import           Control.Monad
-import           Data.Int                  (Int16)
-import qualified Data.Map                  as M
-import qualified Data.Vector.Storable      as V
+import qualified Data.ByteString              as BS
+import qualified Data.ByteString.Unsafe       as BSU
+import           Data.Int                     (Int16)
+import qualified Data.Map                     as M
+import qualified Data.Vector.Storable         as V
+import qualified Data.Vector.Storable.Mutable as VSM
 import           Foreign.C.String
-import           Foreign.C.Types           (CFloat, CInt (..), CShort, CUInt)
-import qualified Foreign.Concurrent        as FC
+import           Foreign.C.Types              (CFloat, CInt (..), CShort, CUInt)
+import qualified Foreign.Concurrent           as FC
 import           Foreign.ForeignPtr
-import           Foreign.Marshal.Alloc     (alloca, finalizerFree, free,
-                                            mallocBytes)
+import           Foreign.Marshal.Alloc        (alloca, finalizerFree, free,
+                                               mallocBytes)
 import           Foreign.Ptr
-import           Foreign.Storable          (peek, sizeOf)
+import           Foreign.Storable             (Storable, peek, sizeOf)
 import           System.Directory
 import           System.IO.Error
 
@@ -337,9 +342,17 @@ newPlayer s@(Synth _ _ _ synth synthRef) =
         return $! Player s player
 
 -- | Create settings, perform an action, and release settings.
--- Settings are released when the action completes or throws.
+-- Settings are released deterministically when the action completes or throws
+-- (or once any child 'Synth' created from them has also been released).
 withSettings :: (Settings -> IO a) -> IO a
-withSettings = bracket newSettings (const $ return ())
+withSettings = bracket onCreate deleteSettings
+  where
+    onCreate = do
+        ptr <- c'new_fluid_settings
+        ref <- newRefHandle (c'delete_fluid_settings ptr)
+        settings <- newForeignPtr_ ptr
+        return $! Settings settings ref
+    deleteSettings (Settings _ ref) = releaseRef ref
 
 -- | Create a synth from settings, load a SoundFont, perform an action,
 -- and release the synth.  The synth is released when the action completes
@@ -363,8 +376,8 @@ withSynth (SynthSettings settings) sfPath action =
 -- | Create a player from synth, perform an action, and release the player.
 -- The player is stopped and released when the action completes or throws.
 withPlayer :: Synth -> (Player -> IO a) -> IO a
-withPlayer synth@(Synth _ _ _ synthFPtr synthRef) action =
-    bracket onCreate deletePlayer action
+withPlayer synth@(Synth _ _ _ synthFPtr synthRef) =
+    bracket onCreate deletePlayer
   where
     onCreate = withForeignPtr synthFPtr $ \ptr -> do
         retainRef synthRef
@@ -531,6 +544,21 @@ renderPCM synth nframes = do
     samples <- synthWriteS16 synth nframes
     return $ PCMBuffer sampleRate 2 samples
 
+-- | Look up @player.timing-source@ from a synth's settings.
+getSynthTimingSource :: Synth -> IO (Maybe String)
+getSynthTimingSource (Synth sf _ _ _ _) =
+    withForeignPtr sf $ \ptr ->
+        withCAString "player.timing-source" $ \ckey ->
+            alloca $ \pstr -> do
+                ret <- c'fluid_settings_dupstr ptr ckey pstr
+                cstr <- peek pstr
+                if ret /= 0 || cstr == nullPtr
+                    then return Nothing
+                    else do
+                        s <- peekCAString cstr
+                        free cstr
+                        return (Just s)
+
 -- | Render an entire MIDI file to PCM audio.
 --
 -- Creates a player, adds the MIDI file, plays it, renders audio in blocks
@@ -539,26 +567,25 @@ renderPCM synth nframes = do
 --
 -- Throws 'IOException' if the MIDI file cannot be loaded or the player fails.
 renderMidi :: Synth -> FilePath -> IO PCMBuffer
-renderMidi synth@(Synth _ _ _ synthFPtr _) path = do
+renderMidi synth path = do
     exists <- doesFileExist path
     unless exists $
         ioError $ mkIOError doesNotExistErrorType
             ("renderMidi: MIDI file not found: " ++ path) Nothing Nothing
-    -- Create player with no finalizer so we can delete it explicitly
-    playerFPtr <- withForeignPtr synthFPtr $ \ptr -> do
-        ptr' <- c'new_fluid_player ptr
-        newForeignPtr_ ptr'
-    let player = Player synth playerFPtr
-    playerAdd player path
-    playerPlay player
-    threadDelay 50000
-    samples <- collectWhilePlaying synth player 8192
-    playerJoin player
-    -- Destroy player before tail render to avoid use-after-free
-    withForeignPtr playerFPtr $ \ptr -> c'delete_fluid_player ptr
+    timingSource <- getSynthTimingSource synth
+    revBlocks <- withPlayer synth $ \player -> do
+        playerAdd player path
+        playerPlay player
+        when (timingSource /= Just "sample") $
+            threadDelay 50000
+        bs <- collectBlocksWhilePlayingRev (synthWriteS16 synth) player 8192
+        playerJoin player
+        return bs
+    -- Player is destroyed before tail render to avoid use-after-free
     tailSamples <- synthWriteS16 synth 4096
+    allSamples <- concatReversedBlocks (tailSamples : revBlocks)
     sampleRate <- getSynthSampleRate synth
-    return $ PCMBuffer sampleRate 2 (samples V.++ tailSamples)
+    return $ PCMBuffer sampleRate 2 allSamples
 
 -- | Convert a storable vector of 'CFloat' samples to 'Float' without
 -- quantization. 'CFloat' is a @newtype@ over 'Float' with identical
@@ -576,30 +603,25 @@ cfloatToFloatVec
 --
 -- Throws 'IOException' if the MIDI file cannot be loaded or the player fails.
 renderMidiFloat :: Synth -> FilePath -> IO PCMBufferFloat
-renderMidiFloat synth@(Synth _ _ _ synthFPtr _) path = do
+renderMidiFloat synth path = do
     exists <- doesFileExist path
     unless exists $
         ioError $ mkIOError doesNotExistErrorType
             ("renderMidiFloat: MIDI file not found: " ++ path) Nothing Nothing
-    blocks <- bracket createPlayer deletePlayer $ \player -> do
+    timingSource <- getSynthTimingSource synth
+    revBlocks <- withPlayer synth $ \player -> do
         playerAdd player path
         playerPlay player
-        threadDelay 50000
-        bs <- collectBlocksWhilePlaying (synthWriteFloat synth) player 8192
+        when (timingSource /= Just "sample") $
+            threadDelay 50000
+        bs <- collectBlocksWhilePlayingRev (synthWriteFloat synth) player 8192
         playerJoin player
         return bs
-    -- Destroy player before tail render to avoid use-after-free
+    -- Player is destroyed before tail render to avoid use-after-free
     tailSamples <- synthWriteFloat synth 4096
+    rawSamples <- concatReversedBlocks (tailSamples : revBlocks)
     sampleRate <- getSynthSampleRate synth
-    let allSamples = cfloatToFloatVec (V.concat (blocks ++ [tailSamples]))
-    return $ PCMBufferFloat sampleRate 2 allSamples
-  where
-    createPlayer = withForeignPtr synthFPtr $ \ptr -> do
-        ptr' <- c'new_fluid_player ptr
-        playerFPtr <- newForeignPtr_ ptr'
-        return $ Player synth playerFPtr
-    deletePlayer (Player _ playerFPtr) =
-        withForeignPtr playerFPtr c'delete_fluid_player
+    return $ PCMBufferFloat sampleRate 2 (cfloatToFloatVec rawSamples)
 
 -- | A file renderer that writes synth audio directly to a file configured
 -- in the synth's settings (e.g., @audio.file.name@, @audio.file.type@,
@@ -666,25 +688,36 @@ renderToWav synth sfPath midiPath = do
             when more loop
     loop
 
--- | Collect rendered audio blocks while the player is active.
-collectBlocksWhilePlaying :: (Int -> IO a) -> Player -> Int -> IO [a]
-collectBlocksWhilePlaying writeBlock player blockSize = go []
+-- | Collect rendered audio blocks in reverse order while the player is active.
+collectBlocksWhilePlayingRev :: (Int -> IO a) -> Player -> Int -> IO [a]
+collectBlocksWhilePlayingRev writeBlock player blockSize = go []
   where
     go acc = do
         status <- playerGetStatus player
         if status == PlayerDone
-            then return (reverse acc)
+            then return acc
             else do
                 block <- writeBlock blockSize
                 go (block : acc)
 
--- | Render audio samples from the synth.
---
--- CollectWhilePlaying helper.
--- Renders in blocks and accumulates them into a list, then concatenates.
-collectWhilePlaying :: Synth -> Player -> Int -> IO (V.Vector Int16)
-collectWhilePlaying synth player blockSize =
-    V.concat <$> collectBlocksWhilePlaying (synthWriteS16 synth) player blockSize
+-- | Concatenate a reversed list of storable vectors into a single newly
+-- allocated vector in one pass without reversing or intermediate copies.
+concatReversedBlocks :: Storable a => [V.Vector a] -> IO (V.Vector a)
+concatReversedBlocks revBlocks = do
+    let !totalLen = sumLengths 0 revBlocks
+    mv <- VSM.unsafeNew totalLen
+    copyRev mv totalLen revBlocks
+    V.unsafeFreeze mv
+  where
+    sumLengths !acc []       = acc
+    sumLengths !acc (v : vs) = sumLengths (acc + V.length v) vs
+    copyRev _ _ [] = return ()
+    copyRev mv !endOff (v : vs) = do
+        let !n = V.length v
+            !startOff = endOff - n
+        when (n > 0) $
+            V.unsafeCopy (VSM.unsafeSlice startOff n mv) v
+        copyRev mv startOff vs
 
 synthProgramChange :: Synth -> Channel -> Program -> IO ()
 synthProgramChange (Synth _ _ _ synth _) c p =
@@ -762,6 +795,17 @@ playerAdd (Player _ player) path = do
             ret <- c'fluid_player_add ptr cstr
             when (ret /= 0) $
                 ioError $ userError $ "Failed to add MIDI file: " ++ path
+
+-- | Add a MIDI file from an in-memory 'BS.ByteString' to the player's
+-- playlist. FluidSynth copies the buffer internally before returning.
+-- Throws 'IOException' if the buffer cannot be added.
+playerAddMem :: Player -> BS.ByteString -> IO ()
+playerAddMem (Player _ player) bs =
+    withForeignPtr player $ \ptr ->
+        BSU.unsafeUseAsCStringLen bs $ \(cstr, len) -> do
+            ret <- c'fluid_player_add_mem ptr (castPtr cstr) (fromIntegral len)
+            when (ret /= 0) $
+                ioError $ userError "Failed to add MIDI data from memory"
 
 -- | Start playback. Throws 'IOException' if the player fails to start.
 playerPlay :: Player -> IO ()
