@@ -1,5 +1,5 @@
 # hsfluidsynth development container
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 # System deps
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -7,6 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     curl \
     ca-certificates \
+    xz-utils \
     git \
     openssh-client \
     gdb strace \
@@ -16,8 +17,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-dev \
     libsndfile1-dev \
     libgmp-dev \
+    libffi-dev \
+    libnuma-dev \
     fluid-soundfont-gm \
     fluid-soundfont-gs \
+    ormolu \
+    hlint \
     && rm -rf /var/lib/apt/lists/* \
     && test -f /usr/share/sounds/sf2/FluidR3_GM.sf2
 
@@ -66,7 +71,7 @@ RUN ARCH=$(uname -m) \
     && case "$ARCH" in aarch64) GHCUP_ARCH=aarch64 ;; *) GHCUP_ARCH=x86_64 ;; esac \
     && curl -fsSL --retry 5 --retry-all-errors --http1.1 "https://downloads.haskell.org/~ghcup/${GHCUP_ARCH}-linux-ghcup" -o /usr/local/bin/ghcup \
     && chmod +x /usr/local/bin/ghcup \
-    && ghcup install ghc 9.10.3 --set \
+    && ghcup install ghc 9.12.5 --set \
     && ghcup install cabal 3.16.1.0 --set \
     && ghcup gc \
     && rm -rf /root/.ghcup/ghc/*/share/doc /root/.ghcup/cache /root/.ghcup/tmp
@@ -74,12 +79,7 @@ RUN ARCH=$(uname -m) \
 ENV PATH="/root/.local/bin:/root/.ghcup/bin:/root/.cabal/bin:${PATH}"
 ENV LANG=C.UTF-8
 
-# Install ormolu and hlint separately: hlint pins ghc-lib-parser 9.12, ormolu pins 9.14.
-# Bound parallelism and skip -O1 on dev tools to avoid RAM thrashing in Docker VM.
-RUN cabal update \
-    && cabal install -j2 --disable-optimization ormolu-0.8.1.1 --installdir=/usr/local/bin --overwrite-policy=always \
-    && cabal install -j2 --disable-optimization hlint-3.10 --installdir=/usr/local/bin --overwrite-policy=always \
-    && rm -rf /root/.cache/cabal /root/.cabal/store /root/.cabal/logs /root/.cabal/packages
+# ormolu and hlint are installed from Debian Trixie apt above.
 
 # jj
 ARG JJ_VERSION=v0.46.0

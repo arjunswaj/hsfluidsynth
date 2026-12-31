@@ -13,7 +13,7 @@ Requirements
 - **FluidSynth >= 2.0.0** (the C library is linked via `pkg-config`). The
   bindings use `new_fluid_sequencer2`, `fluid_player_seek`, and other APIs
   introduced in the 2.x series; earlier FluidSynth is not supported.
-- GHC 9.2+ (tested with GHC 9.10.3).
+- GHC 9.2+ (tested with GHC 9.12.5).
 - `pkg-config` resolvable at configuration time.
 
 Building
